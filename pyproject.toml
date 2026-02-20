@@ -46,7 +46,7 @@ dependencies = [
 
 [project.optional-dependencies]
 logfire = [
-    "logfire[litellm,httpx]>=4.0.0",
+    "logfire[litellm]>=4.0.0",
 ]
 dev = [
     "pytest>=9.0.0,<10.0.0",

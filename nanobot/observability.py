@@ -1,41 +1,32 @@
 """Logfire observability integration.
 
 Optional instrumentation — requires ``pip install nanobot-ai[logfire]``.
-When Logfire is not installed or not enabled, all public functions here are
-safe no-ops so the rest of the codebase never needs to guard imports.
+When Logfire is not installed or not enabled, ``setup()`` is a safe no-op.
 """
 
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Generator
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from nanobot.config.schema import LogfireConfig
 
-_logfire_available = False
-_configured = False
-
 try:
     import logfire as _logfire
-
-    _logfire_available = True
 except ImportError:
     _logfire = None  # type: ignore[assignment]
 
 
 def setup(config: LogfireConfig) -> bool:
-    """Initialise Logfire if enabled and installed.
+    """Configure Logfire and instrument LiteLLM.
 
     Returns True if Logfire was successfully configured.
     """
-    global _configured
-
     if not config.enabled:
         return False
 
-    if not _logfire_available:
+    if _logfire is None:
         from loguru import logger
 
         logger.warning(
@@ -64,44 +55,4 @@ def setup(config: LogfireConfig) -> bool:
     except Exception:
         pass  # extra not installed or version mismatch
 
-    # Instrument httpx — captures outgoing HTTP requests (web_search, web_fetch)
-    try:
-        _logfire.instrument_httpx()
-    except Exception:
-        pass
-
-    _configured = True
     return True
-
-
-def is_active() -> bool:
-    """Return True if Logfire instrumentation is active."""
-    return _configured
-
-
-@contextmanager
-def span(name: str, **attributes: Any) -> Generator[Any, None, None]:
-    """Create a Logfire span, or a no-op context manager if Logfire is inactive."""
-    if _configured and _logfire is not None:
-        with _logfire.span(name, **attributes) as s:
-            yield s
-    else:
-        yield None
-
-
-def info(message: str, **kwargs: Any) -> None:
-    """Log an info-level message to Logfire."""
-    if _configured and _logfire is not None:
-        _logfire.info(message, **kwargs)
-
-
-def warn(message: str, **kwargs: Any) -> None:
-    """Log a warning to Logfire."""
-    if _configured and _logfire is not None:
-        _logfire.warn(message, **kwargs)
-
-
-def error(message: str, **kwargs: Any) -> None:
-    """Log an error to Logfire."""
-    if _configured and _logfire is not None:
-        _logfire.error(message, **kwargs)
