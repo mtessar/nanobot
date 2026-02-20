@@ -262,6 +262,15 @@ class MCPServerConfig(Base):
     headers: dict[str, str] = Field(default_factory=dict)  # HTTP: Custom HTTP Headers
 
 
+class LogfireConfig(Base):
+    """Logfire observability configuration."""
+
+    enabled: bool = False  # Enable Logfire instrumentation
+    token: str = ""  # Logfire write token (or set LOGFIRE_TOKEN env var)
+    service_name: str = "nanobot"  # Service name shown in Logfire UI
+    environment: str = ""  # Environment label (e.g. "production", "development")
+
+
 class ToolsConfig(Base):
     """Tools configuration."""
 
@@ -279,6 +288,7 @@ class Config(BaseSettings):
     providers: ProvidersConfig = Field(default_factory=ProvidersConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    logfire: LogfireConfig = Field(default_factory=LogfireConfig)
 
     @property
     def workspace_path(self) -> Path:

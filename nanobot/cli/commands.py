@@ -336,14 +336,18 @@ def gateway(
     from nanobot.cron.service import CronService
     from nanobot.cron.types import CronJob
     from nanobot.heartbeat.service import HeartbeatService
-    
+    from nanobot import observability
+
     if verbose:
         import logging
         logging.basicConfig(level=logging.DEBUG)
-    
+
     console.print(f"{__logo__} Starting nanobot gateway on port {port}...")
-    
+
     config = load_config()
+
+    if observability.setup(config.logfire):
+        console.print("[green]✓[/green] Logfire instrumentation enabled")
     bus = MessageBus()
     provider = _make_provider(config)
     session_manager = SessionManager(config.workspace_path)
@@ -454,9 +458,12 @@ def agent(
     from nanobot.bus.queue import MessageBus
     from nanobot.agent.loop import AgentLoop
     from nanobot.cron.service import CronService
+    from nanobot import observability
     from loguru import logger
-    
+
     config = load_config()
+
+    observability.setup(config.logfire)
     
     bus = MessageBus()
     provider = _make_provider(config)

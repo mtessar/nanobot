@@ -15,6 +15,7 @@ from nanobot.bus.queue import MessageBus
 from nanobot.providers.base import LLMProvider
 from nanobot.agent.context import ContextBuilder
 from nanobot.agent.tools.registry import ToolRegistry
+from nanobot import observability
 from nanobot.agent.tools.filesystem import ReadFileTool, WriteFileTool, EditFileTool, ListDirTool
 from nanobot.agent.tools.shell import ExecTool
 from nanobot.agent.tools.web import WebSearchTool, WebFetchTool
@@ -186,62 +187,78 @@ class AgentLoop:
         tools_used: list[str] = []
         text_only_retried = False
 
-        while iteration < self.max_iterations:
-            iteration += 1
+        with observability.span(
+            "agent loop", model=self.model, max_iterations=self.max_iterations,
+        ) as loop_span:
+            while iteration < self.max_iterations:
+                iteration += 1
 
-            response = await self.provider.chat(
-                messages=messages,
-                tools=self.tools.get_definitions(),
-                model=self.model,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-            )
-
-            if response.has_tool_calls:
-                if on_progress:
-                    clean = self._strip_think(response.content)
-                    if clean:
-                        await on_progress(clean)
-                    await on_progress(self._tool_hint(response.tool_calls))
-
-                tool_call_dicts = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments, ensure_ascii=False)
-                        }
-                    }
-                    for tc in response.tool_calls
-                ]
-                messages = self.context.add_assistant_message(
-                    messages, response.content, tool_call_dicts,
-                    reasoning_content=response.reasoning_content,
-                )
-
-                for tool_call in response.tool_calls:
-                    tools_used.append(tool_call.name)
-                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
-                    logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
-                    result = await self.tools.execute(tool_call.name, tool_call.arguments)
-                    messages = self.context.add_tool_result(
-                        messages, tool_call.id, tool_call.name, result
+                with observability.span("llm call", iteration=iteration, model=self.model):
+                    response = await self.provider.chat(
+                        messages=messages,
+                        tools=self.tools.get_definitions(),
+                        model=self.model,
+                        temperature=self.temperature,
+                        max_tokens=self.max_tokens,
                     )
-            else:
-                final_content = self._strip_think(response.content)
-                # Some models send an interim text response before tool calls.
-                # Give them one retry; don't forward the text to avoid duplicates.
-                if not tools_used and not text_only_retried and final_content:
-                    text_only_retried = True
-                    logger.debug("Interim text response (no tools used yet), retrying: {}", final_content[:80])
+
+                if response.has_tool_calls:
+                    if on_progress:
+                        clean = self._strip_think(response.content)
+                        if clean:
+                            await on_progress(clean)
+                        await on_progress(self._tool_hint(response.tool_calls))
+
+                    tool_call_dicts = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False)
+                            }
+                        }
+                        for tc in response.tool_calls
+                    ]
                     messages = self.context.add_assistant_message(
-                        messages, response.content,
+                        messages, response.content, tool_call_dicts,
                         reasoning_content=response.reasoning_content,
                     )
-                    final_content = None
-                    continue
-                break
+
+                    for tool_call in response.tool_calls:
+                        tools_used.append(tool_call.name)
+                        args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
+                        logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
+                        with observability.span(
+                            "tool call {tool_name}",
+                            tool_name=tool_call.name,
+                            tool_args=args_str[:500],
+                        ):
+                            result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                else:
+                    final_content = self._strip_think(response.content)
+                    # Some models send an interim text response before tool calls.
+                    # Give them one retry; don't forward the text to avoid duplicates.
+                    if not tools_used and not text_only_retried and final_content:
+                        text_only_retried = True
+                        logger.debug("Interim text response (no tools used yet), retrying: {}", final_content[:80])
+                        messages = self.context.add_assistant_message(
+                            messages, response.content,
+                            reasoning_content=response.reasoning_content,
+                        )
+                        final_content = None
+                        continue
+                    break
+
+            if loop_span is not None:
+                try:
+                    loop_span.set_attribute("iterations", iteration)
+                    loop_span.set_attribute("tools_used", json.dumps(tools_used))
+                except Exception:
+                    pass
 
         return final_content, tools_used
 
@@ -305,81 +322,87 @@ class AgentLoop:
         # System messages route back via chat_id ("channel:chat_id")
         if msg.channel == "system":
             return await self._process_system_message(msg)
-        
+
         preview = msg.content[:80] + "..." if len(msg.content) > 80 else msg.content
         logger.info("Processing message from {}:{}: {}", msg.channel, msg.sender_id, preview)
-        
-        key = session_key or msg.session_key
-        session = self.sessions.get_or_create(key)
-        
-        # Handle slash commands
-        cmd = msg.content.strip().lower()
-        if cmd == "/new":
-            # Capture messages before clearing (avoid race condition with background task)
-            messages_to_archive = session.messages.copy()
-            session.clear()
+
+        with observability.span(
+            "process message",
+            channel=msg.channel,
+            sender_id=msg.sender_id,
+            message_preview=preview,
+        ):
+            key = session_key or msg.session_key
+            session = self.sessions.get_or_create(key)
+
+            # Handle slash commands
+            cmd = msg.content.strip().lower()
+            if cmd == "/new":
+                # Capture messages before clearing (avoid race condition with background task)
+                messages_to_archive = session.messages.copy()
+                session.clear()
+                self.sessions.save(session)
+                self.sessions.invalidate(session.key)
+
+                async def _consolidate_and_cleanup():
+                    temp_session = Session(key=session.key)
+                    temp_session.messages = messages_to_archive
+                    await self._consolidate_memory(temp_session, archive_all=True)
+
+                asyncio.create_task(_consolidate_and_cleanup())
+                return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
+                                      content="New session started. Memory consolidation in progress.")
+            if cmd == "/help":
+                return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
+                                      content="🐈 nanobot commands:\n/new — Start a new conversation\n/help — Show available commands")
+
+            if len(session.messages) > self.memory_window and session.key not in self._consolidating:
+                self._consolidating.add(session.key)
+
+                async def _consolidate_and_unlock():
+                    try:
+                        await self._consolidate_memory(session)
+                    finally:
+                        self._consolidating.discard(session.key)
+
+                asyncio.create_task(_consolidate_and_unlock())
+
+            self._set_tool_context(msg.channel, msg.chat_id, msg.metadata.get("message_id"))
+            initial_messages = self.context.build_messages(
+                history=session.get_history(max_messages=self.memory_window),
+                current_message=msg.content,
+                media=msg.media if msg.media else None,
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+            )
+
+            async def _bus_progress(content: str) -> None:
+                await self.bus.publish_outbound(OutboundMessage(
+                    channel=msg.channel, chat_id=msg.chat_id, content=content,
+                    metadata=msg.metadata or {},
+                ))
+
+            final_content, tools_used = await self._run_agent_loop(
+                initial_messages, on_progress=on_progress or _bus_progress,
+            )
+
+            if final_content is None:
+                final_content = "I've completed processing but have no response to give."
+
+            preview = final_content[:120] + "..." if len(final_content) > 120 else final_content
+            logger.info("Response to {}:{}: {}", msg.channel, msg.sender_id, preview)
+
+            session.add_message("user", msg.content)
+            session.add_message("assistant", final_content,
+                                tools_used=tools_used if tools_used else None)
             self.sessions.save(session)
-            self.sessions.invalidate(session.key)
 
-            async def _consolidate_and_cleanup():
-                temp_session = Session(key=session.key)
-                temp_session.messages = messages_to_archive
-                await self._consolidate_memory(temp_session, archive_all=True)
-
-            asyncio.create_task(_consolidate_and_cleanup())
-            return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
-                                  content="New session started. Memory consolidation in progress.")
-        if cmd == "/help":
-            return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
-                                  content="🐈 nanobot commands:\n/new — Start a new conversation\n/help — Show available commands")
-        
-        if len(session.messages) > self.memory_window and session.key not in self._consolidating:
-            self._consolidating.add(session.key)
-
-            async def _consolidate_and_unlock():
-                try:
-                    await self._consolidate_memory(session)
-                finally:
-                    self._consolidating.discard(session.key)
-
-            asyncio.create_task(_consolidate_and_unlock())
-
-        self._set_tool_context(msg.channel, msg.chat_id, msg.metadata.get("message_id"))
-        initial_messages = self.context.build_messages(
-            history=session.get_history(max_messages=self.memory_window),
-            current_message=msg.content,
-            media=msg.media if msg.media else None,
-            channel=msg.channel,
-            chat_id=msg.chat_id,
-        )
-
-        async def _bus_progress(content: str) -> None:
-            await self.bus.publish_outbound(OutboundMessage(
-                channel=msg.channel, chat_id=msg.chat_id, content=content,
-                metadata=msg.metadata or {},
-            ))
-
-        final_content, tools_used = await self._run_agent_loop(
-            initial_messages, on_progress=on_progress or _bus_progress,
-        )
-
-        if final_content is None:
-            final_content = "I've completed processing but have no response to give."
-        
-        preview = final_content[:120] + "..." if len(final_content) > 120 else final_content
-        logger.info("Response to {}:{}: {}", msg.channel, msg.sender_id, preview)
-        
-        session.add_message("user", msg.content)
-        session.add_message("assistant", final_content,
-                            tools_used=tools_used if tools_used else None)
-        self.sessions.save(session)
-        
-        return OutboundMessage(
-            channel=msg.channel,
-            chat_id=msg.chat_id,
-            content=final_content,
-            metadata=msg.metadata or {},  # Pass through for channel-specific needs (e.g. Slack thread_ts)
-        )
+            return OutboundMessage(
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                content=final_content,
+                metadata=msg.metadata or {},  # Pass through for channel-specific needs (e.g. Slack thread_ts)
+            )
     
     async def _process_system_message(self, msg: InboundMessage) -> OutboundMessage | None:
         """
@@ -431,6 +454,16 @@ class AgentLoop:
             archive_all: If True, clear all messages and reset session (for /new command).
                        If False, only write to files without modifying session.
         """
+        with observability.span(
+            "memory consolidation",
+            session_key=session.key,
+            archive_all=archive_all,
+            message_count=len(session.messages),
+        ):
+            return await self._consolidate_memory_inner(session, archive_all)
+
+    async def _consolidate_memory_inner(self, session, archive_all: bool = False) -> None:
+        """Inner implementation of memory consolidation."""
         memory = MemoryStore(self.workspace)
 
         if archive_all:
