@@ -4,6 +4,7 @@ import asyncio
 from contextlib import AsyncExitStack
 import json
 import json_repair
+import os
 from pathlib import Path
 import re
 from typing import Any, Awaitable, Callable
@@ -54,6 +55,7 @@ class AgentLoop:
         restrict_to_workspace: bool = False,
         session_manager: SessionManager | None = None,
         mcp_servers: dict | None = None,
+        anthropic_api_key: str | None = None,
     ):
         from nanobot.config.schema import ExecToolConfig
         from nanobot.cron.service import CronService
@@ -84,13 +86,19 @@ class AgentLoop:
             exec_config=self.exec_config,
             restrict_to_workspace=restrict_to_workspace,
         )
-        
+
         self._running = False
         self._mcp_servers = mcp_servers or {}
         self._mcp_stack: AsyncExitStack | None = None
         self._mcp_connected = False
         self._consolidating: set[str] = set()  # Session keys with consolidation in progress
         self._register_default_tools()
+
+        # Agent SDK configuration
+        self._anthropic_api_key = anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+        self._sdk_sessions: dict[str, str] = {}  # session_key → SDK session_id
+        self._sdk_mcp_servers = self._setup_sdk_mcp_servers()
+        self._sdk_model = self._resolve_sdk_model()
     
     def _register_default_tools(self) -> None:
         """Register the default set of tools."""
@@ -169,86 +177,175 @@ class AgentLoop:
         self,
         initial_messages: list[dict],
         on_progress: Callable[[str], Awaitable[None]] | None = None,
+        session_key: str | None = None,
     ) -> tuple[str | None, list[str]]:
         """
-        Run the agent iteration loop.
+        Run the agent iteration loop using the Claude Agent SDK.
+
+        The SDK handles the LLM calls and tool execution internally.
+        Nanobot-specific tools (message, spawn, cron) are exposed as an
+        in-process MCP server; file/shell/web tools use Claude Code built-ins.
 
         Args:
-            initial_messages: Starting messages for the LLM conversation.
+            initial_messages: Starting messages for the conversation.
             on_progress: Optional callback to push intermediate content to the user.
+            session_key: Session key for SDK session resume tracking.
 
         Returns:
             Tuple of (final_content, list_of_tools_used).
         """
-        messages = initial_messages
-        iteration = 0
+        from claude_agent_sdk import (
+            query as sdk_query,
+            AssistantMessage,
+            ResultMessage,
+            TextBlock,
+            ToolUseBlock,
+        )
+
+        # Extract system prompt and current user message
+        system_prompt = initial_messages[0]["content"]
+        current_message = initial_messages[-1]["content"]
+
+        # Check for existing SDK session to resume
+        sdk_session_id = self._sdk_sessions.get(session_key) if session_key else None
+
+        # When no session to resume, include conversation history in system prompt
+        if not sdk_session_id:
+            history = initial_messages[1:-1]
+            if history:
+                formatted = self._format_history_for_sdk(history)
+                system_prompt += f"\n\n## Conversation History\n\n{formatted}"
+
+        # Handle multimodal content (extract text for now)
+        if isinstance(current_message, list):
+            for part in current_message:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    current_message = part["text"]
+                    break
+            else:
+                current_message = str(current_message)
+
+        options = self._build_sdk_options(
+            system_prompt=system_prompt,
+            sdk_session_id=sdk_session_id,
+        )
+
         final_content = None
         tools_used: list[str] = []
-        text_only_retried = False
 
-        while iteration < self.max_iterations:
-            iteration += 1
-
-            response = await self.provider.chat(
-                messages=messages,
-                tools=self.tools.get_definitions(),
-                model=self.model,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-            )
-
-            if response.has_tool_calls:
-                if on_progress:
-                    clean = self._strip_think(response.content)
-                    if clean:
-                        await on_progress(clean)
-                    await on_progress(self._tool_hint(response.tool_calls))
-
-                tool_call_dicts = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments, ensure_ascii=False)
-                        }
-                    }
-                    for tc in response.tool_calls
-                ]
-                messages = self.context.add_assistant_message(
-                    messages, response.content, tool_call_dicts,
-                    reasoning_content=response.reasoning_content,
-                )
-
-                for tool_call in response.tool_calls:
-                    tools_used.append(tool_call.name)
-                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
-                    logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
-                    result = await self.tools.execute(tool_call.name, tool_call.arguments)
-                    messages = self.context.add_tool_result(
-                        messages, tool_call.id, tool_call.name, result
+        try:
+            async for message in sdk_query(prompt=current_message, options=options):
+                if isinstance(message, AssistantMessage):
+                    has_tool_use = any(
+                        isinstance(b, ToolUseBlock) for b in message.content
                     )
-            else:
-                final_content = self._strip_think(response.content)
-                # Some models send an interim text response before tool calls.
-                # Give them one retry; don't forward the text to avoid duplicates.
-                if not tools_used and not text_only_retried and final_content:
-                    text_only_retried = True
-                    logger.debug("Interim text response (no tools used yet), retrying: {}", final_content[:80])
-                    messages = self.context.add_assistant_message(
-                        messages, response.content,
-                        reasoning_content=response.reasoning_content,
-                    )
-                    final_content = None
-                    continue
-                break
+                    for block in message.content:
+                        if isinstance(block, TextBlock):
+                            # Only send as progress if this turn also has tool calls
+                            if has_tool_use and on_progress and block.text:
+                                await on_progress(block.text)
+                            final_content = block.text
+                        elif isinstance(block, ToolUseBlock):
+                            name = block.name
+                            # Strip MCP prefix for nanobot-specific tools
+                            if name.startswith("mcp__nanobot__"):
+                                name = name[len("mcp__nanobot__"):]
+                            tools_used.append(name)
+                            if on_progress:
+                                await on_progress(f'{name}(...)')
+
+                elif isinstance(message, ResultMessage):
+                    if session_key:
+                        self._sdk_sessions[session_key] = message.session_id
+                    if message.result:
+                        final_content = message.result
+                    if message.is_error:
+                        logger.error("SDK query completed with error: {}", message.result)
+
+        except Exception as e:
+            logger.error("SDK agent loop failed: {}", e)
+            final_content = f"I encountered an error: {e}"
 
         return final_content, tools_used
+
+    def _setup_sdk_mcp_servers(self) -> dict:
+        """Build MCP server config for the Agent SDK."""
+        from nanobot.agent.sdk_tools import create_nanobot_mcp_server
+
+        servers: dict = {}
+
+        # Wrap nanobot-specific tools as an in-process MCP server
+        servers["nanobot"] = create_nanobot_mcp_server(
+            self.tools.get("message"),
+            self.tools.get("spawn"),
+            self.tools.get("cron"),
+        )
+
+        # Convert external MCP servers from nanobot config
+        for name, cfg in self._mcp_servers.items():
+            if cfg.command:
+                servers[name] = {
+                    "command": cfg.command,
+                    "args": cfg.args,
+                    "env": dict(cfg.env) if cfg.env else {},
+                }
+            elif cfg.url:
+                servers[name] = {
+                    "type": "http",
+                    "url": cfg.url,
+                    "headers": dict(cfg.headers) if cfg.headers else {},
+                }
+
+        return servers
+
+    def _resolve_sdk_model(self) -> str | None:
+        """Resolve model name for the Agent SDK (strips provider prefix)."""
+        model = self.model
+        # Strip provider prefix (e.g. "anthropic/claude-opus-4-5" → "claude-opus-4-5")
+        if "/" in model:
+            model = model.split("/", 1)[1]
+        if "claude" in model.lower():
+            return model
+        return None  # Let SDK use its default
+
+    def _build_sdk_options(
+        self,
+        system_prompt: str,
+        sdk_session_id: str | None = None,
+    ) -> "ClaudeAgentOptions":
+        """Build ClaudeAgentOptions for a query."""
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        env = {}
+        if self._anthropic_api_key:
+            env["ANTHROPIC_API_KEY"] = self._anthropic_api_key
+
+        return ClaudeAgentOptions(
+            system_prompt={"type": "preset", "preset": "claude_code", "append": system_prompt},
+            permission_mode="bypassPermissions",
+            max_turns=self.max_iterations,
+            cwd=str(self.workspace),
+            mcp_servers=self._sdk_mcp_servers,
+            resume=sdk_session_id,
+            model=self._sdk_model,
+            env=env,
+            setting_sources=[],  # Don't load external Claude Code settings
+        )
+
+    @staticmethod
+    def _format_history_for_sdk(history: list[dict]) -> str:
+        """Format conversation history as text for the SDK system prompt."""
+        lines = []
+        for msg in history:
+            role = msg.get("role", "unknown").upper()
+            content = msg.get("content", "")
+            if isinstance(content, str) and content:
+                lines.append(f"{role}: {content}")
+        return "\n\n".join(lines)
 
     async def run(self) -> None:
         """Run the agent loop, processing messages from the bus."""
         self._running = True
-        await self._connect_mcp()
         logger.info("Agent loop started")
 
         while self._running:
@@ -360,7 +457,7 @@ class AgentLoop:
             ))
 
         final_content, tools_used = await self._run_agent_loop(
-            initial_messages, on_progress=on_progress or _bus_progress,
+            initial_messages, on_progress=on_progress or _bus_progress, session_key=key,
         )
 
         if final_content is None:
@@ -409,7 +506,7 @@ class AgentLoop:
             channel=origin_channel,
             chat_id=origin_chat_id,
         )
-        final_content, _ = await self._run_agent_loop(initial_messages)
+        final_content, _ = await self._run_agent_loop(initial_messages, session_key=session_key)
 
         if final_content is None:
             final_content = "Background task completed."
@@ -544,7 +641,6 @@ Respond with ONLY valid JSON, no markdown fences."""
         Returns:
             The agent's response.
         """
-        await self._connect_mcp()
         msg = InboundMessage(
             channel=channel,
             sender_id="user",
